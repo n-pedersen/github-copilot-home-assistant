@@ -1,14 +1,25 @@
 {
   "domain": "github_copilot",
   "name": "GitHub Copilot",
-  "after_dependencies": ["recorder"],
-  "categories": ["ai_voice.ai_models"],
-  "codeowners": ["@ChrisRomp"],
+  "after_dependencies": [
+    "recorder"
+  ],
+  "categories": [
+    "ai_voice.ai_models"
+  ],
+  "codeowners": [
+    "@ChrisRomp"
+  ],
   "config_flow": true,
-  "dependencies": ["ai_task", "conversation"],
+  "dependencies": [
+    "ai_task",
+    "conversation"
+  ],
   "documentation": "https://github.com/ChrisRomp/github-copilot-home-assistant",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ChrisRomp/github-copilot-home-assistant/issues",
-  "requirements": ["github-copilot-sdk==1.0.31"],
-  "version": "0.7.1"
+  "requirements": [
+    "github-copilot-sdk==1.0.31"
+  ],
+  "version": "0.7.2"
 }
