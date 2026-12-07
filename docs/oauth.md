@@ -12,6 +12,14 @@ The OAuth App must keep these settings:
   scope, which asks for expiring tokens even if the app setting is off.
   It requests no repository access.
 
+On GHE.com, use an app registered on the tenant with device flow and expiring
+user tokens enabled. Supply its public client ID during setup; do not enter a
+client secret. Device-code requests, token exchange and refresh use the
+tenant's web origin, while account identity uses `https://api.<tenant>.ghe.com/user`.
+Reauthentication keeps the tenant and checks the account ID on that tenant.
+Each native SDK process (including model discovery) receives the same
+tenant host without modifying the Home Assistant process environment.
+
 The integration stores both tokens in the config entry, renews the access
 token when roughly an hour remains (as required by the SDK), and saves the new
 pair each time without reloading the integration or discarding active chats.

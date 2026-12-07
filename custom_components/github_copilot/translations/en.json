@@ -6,6 +6,23 @@
         "description": "Choose how Home Assistant should authenticate with GitHub.",
         "menu_options": {
           "oauth": "Sign in with GitHub",
+          "pat": "Use a fine-grained personal access token",
+          "enterprise": "Connect to GitHub Enterprise Cloud with data residency"
+        }
+      },
+      "enterprise": {
+        "title": "GitHub Enterprise Cloud",
+        "description": "Enter your GHE.com tenant URL (for example, https://octocorp.ghe.com). To use browser sign-in, supply the public client ID of a device-flow app registered on that tenant. Leave it blank to use a fine-grained token.",
+        "data": {
+          "github_host": "GitHub Enterprise tenant URL",
+          "oauth_client_id": "OAuth application client ID"
+        }
+      },
+      "enterprise_auth": {
+        "title": "GitHub Enterprise authentication",
+        "description": "Choose how Home Assistant should authenticate with {github_host}.",
+        "menu_options": {
+          "oauth": "Sign in with GitHub",
           "pat": "Use a fine-grained personal access token"
         }
       },
@@ -67,7 +84,7 @@
     "abort": {
       "account_mismatch": "Sign in with the same GitHub account originally used for this integration. To change accounts, add a separate GitHub Copilot integration.",
       "account_identity_unknown": "The original GitHub account could not be verified. Restore its credentials and try again, or remove and re-add this integration to explicitly choose an account.",
-      "oauth_not_configured": "Browser sign-in is unavailable because the project OAuth app has not been configured. Use a fine-grained personal access token.",
+      "oauth_not_configured": "Browser sign-in requires an OAuth app client ID for this GitHub host. Use a fine-grained personal access token or start setup again with a client ID.",
       "oauth_unavailable": "Could not start GitHub sign-in. Check the Home Assistant connection to GitHub and try again.",
       "oauth_expired": "The GitHub device code expired. Start the sign-in flow again.",
       "oauth_failed": "GitHub sign-in did not complete. Start the sign-in flow again.",
@@ -79,6 +96,7 @@
       "quota_exceeded": "GitHub Copilot quota exceeded. Check your AI Credits usage and limits in GitHub, or contact your organization administrator."
     },
     "error": {
+      "invalid_enterprise_host": "Enter the tenant hostname or HTTPS URL (for example, https://octocorp.ghe.com), without an organization path or API prefix.",
       "invalid_pat": "Use a fine-grained PAT with Copilot Requests permission. Classic PATs are not supported.",
       "home_assistant_api_unavailable": "Administrator tools require Home Assistant 2026.11 or newer. Turn them off or update Home Assistant.",
       "mcp_server_changed": "An MCP server was removed and set up again while this form was open. Select it again, then save."

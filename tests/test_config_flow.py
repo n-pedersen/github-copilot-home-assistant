@@ -103,6 +103,78 @@ async def test_oauth_progress_reuses_one_poll_and_returns_model_form(
     setup.flow.async_remove()
 
 
+@pytest.mark.parametrize("browser_sign_in", [False, True])
+async def test_enterprise_setup_binds_credentials_and_models_to_tenant(
+    flow_setup, monkeypatch, browser_sign_in
+):
+    setup = flow_setup
+    assert "enterprise" in (await setup.flow.async_step_user())["menu_options"]
+    rejected = await setup.flow.async_step_enterprise({"github_host": "example.org"})
+    assert rejected["errors"] == {"github_host": "invalid_enterprise_host"}
+    setup.device.assert_not_awaited()
+    user_input = {"github_host": "https://Tenant.ghe.com/"}
+    if browser_sign_in:
+        user_input["oauth_client_id"] = " tenant-client "
+    menu = await setup.flow.async_step_enterprise(user_input)
+    assert menu["step_id"] == "enterprise_auth"
+    assert menu["menu_options"] == (["oauth", "pat"] if browser_sign_in else ["pat"])
+
+    if browser_sign_in:
+        setup.device.return_value["verification_uri"] = (
+            "https://tenant.ghe.com/login/device"
+        )
+        poll = AsyncMock(
+            return_value={"auth_method": "oauth", "access_token": "access"}
+        )
+        monkeypatch.setattr(setup.module, "poll_for_device_token", poll)
+        progress = await setup.flow.async_step_oauth()
+        assert progress["description_placeholders"]["verification_uri"] == (
+            "https://tenant.ghe.com/login/device"
+        )
+        await progress["progress_task"]
+        assert setup.device.call_args.args[1] == "tenant-client"
+        assert setup.device.call_args.kwargs["host"] == "tenant.ghe.com"
+        assert poll.call_args.kwargs["host"] == "tenant.ghe.com"
+        assert poll.call_args.kwargs["client_id"] == "tenant-client"
+        form = await setup.flow.async_step_oauth_complete()
+    else:
+        form = await setup.flow.async_step_pat({"token": "github_pat_test"})
+
+    result = await setup.flow.async_step_model(
+        form["data_schema"]({"model": "gpt-6-luna"})
+    )
+    assert result["title"] == "GitHub Copilot (tenant.ghe.com)"
+    assert result["data"]["github_host"] == "tenant.ghe.com"
+    assert result["data"].get("oauth_client_id") == (
+        "tenant-client" if browser_sign_in else None
+    )
+    assert setup.identity.call_args.kwargs["host"] == "tenant.ghe.com"
+    assert setup.probe.call_args.kwargs["host"] == "tenant.ghe.com"
+    setup.flow.async_remove()
+
+
+async def test_enterprise_reauth_cannot_change_tenant_or_account(flow_setup):
+    setup = flow_setup
+    entry = SimpleNamespace(
+        entry_id="entry",
+        data={
+            "account_id": "456",
+            "auth_method": "pat",
+            "github_host": "tenant.ghe.com",
+        },
+    )
+    setup.flow.context = {"entry_id": entry.entry_id}
+    setup.flow.hass.config_entries.async_get_entry = Mock(return_value=entry)
+    menu = await setup.flow.async_step_reauth(entry.data)
+    assert menu["menu_options"] == ["pat"]
+    rejected = await setup.flow.async_step_enterprise({"github_host": "other.ghe.com"})
+    assert rejected["reason"] == "account_mismatch"
+    rejected = await setup.flow.async_step_pat({"token": "github_pat_test"})
+    assert rejected["reason"] == "account_mismatch"
+    assert setup.identity.call_args.kwargs["host"] == "tenant.ghe.com"
+    setup.probe.assert_not_awaited()
+
+
 @pytest.mark.parametrize("auth_method", ["oauth", "pat"])
 @pytest.mark.parametrize("device_control_enabled", [False, True])
 @pytest.mark.parametrize("prompt", [None, "", "Keep {{ user }} instructions literal."])
@@ -381,7 +453,7 @@ async def test_successful_reauth_supersedes_inflight_refresh(flow_setup, monkeyp
         }
 
     monkeypatch.setattr(auth, "refresh_oauth_token", refresh)
-    store = auth.CredentialStore(setup.flow.hass, entry, "client")
+    store = auth.CredentialStore(setup.flow.hass, entry)
     pending = asyncio.create_task(store.async_get_access_token())
     await entered.wait()
     result = await setup.flow.async_step_pat({"token": "github_pat_replacement"})

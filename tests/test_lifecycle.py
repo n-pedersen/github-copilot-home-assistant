@@ -11,7 +11,7 @@ from custom_components.github_copilot.auth import (
     CredentialStore,
     async_start_reauth_flow,
 )
-from custom_components.github_copilot.const import DOMAIN, OAUTH_CLIENT_ID
+from custom_components.github_copilot.const import DOMAIN
 from custom_components.github_copilot.runtime import remove_entry_directory
 
 
@@ -52,8 +52,8 @@ async def test_refresh_does_not_reload_or_stop_active_runtime(ha_boundary, monke
             }
         ),
     )
-    first = CredentialStore(hass, entry, OAUTH_CLIENT_ID)
-    second = CredentialStore(hass, entry, OAUTH_CLIENT_ID)
+    first = CredentialStore(hass, entry)
+    second = CredentialStore(hass, entry)
     assert first._refresh_lock is second._refresh_lock
     assert await asyncio.gather(
         first.async_get_access_token(), second.async_get_access_token()

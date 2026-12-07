@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -19,6 +20,7 @@ from .auth import (
     OAuthError,
     ReauthenticationRequired,
     async_start_reauth_flow,
+    github_host,
 )
 from .cleanup import async_wait_cleanup
 from .const import (
@@ -30,9 +32,9 @@ from .const import (
     CONF_MODEL_BILLING,
     DATA_SESSION_CLEANUP_LOCK,
     DOMAIN,
+    GITHUB_COM_HOST,
     MODEL_CACHE_SECONDS,
     MODELS_UPDATED_SIGNAL,
-    OAUTH_CLIENT_ID,
     SDK_CLEANUP_TIMEOUT_SECONDS,
     SDK_FORCE_STOP_TIMEOUT_SECONDS,
     SDK_TOKEN_MIN_LIFETIME_SECONDS,
@@ -53,6 +55,17 @@ _LOGGER = logging.getLogger(__name__)
 _DATA_PROBE_CLEANUP = f"{DOMAIN}_probe_cleanup"
 
 
+def _runtime_environment(host: str) -> dict[str, str] | None:
+    """Scope the Copilot host override to the child process for this entry."""
+    if host == GITHUB_COM_HOST:
+        return None
+    env = dict(os.environ)
+    env.pop("COPILOT_API_URL", None)
+    env.pop("GITHUB_COPILOT_API_TOKEN", None)
+    env.update(COPILOT_GH_HOST=host, GH_HOST=host)
+    return env
+
+
 class CopilotRuntime:
     """Own the SDK client process for one config entry."""
 
@@ -61,7 +74,7 @@ class CopilotRuntime:
         self.entry = entry
         self.options = dict(entry.options)
         self.memory = MemoryManager(hass, entry.entry_id)
-        self.credentials = CredentialStore(hass, entry, OAUTH_CLIENT_ID)
+        self.credentials = CredentialStore(hass, entry)
         self.client: Any | None = None
         self.backend: Any | None = None
         self.base_directory = Path(hass.config.path(".storage", DOMAIN, entry.entry_id))
@@ -82,6 +95,7 @@ class CopilotRuntime:
         from copilot import CopilotClient
         from copilot.client import RuntimeConnection
 
+        host = github_host(self.entry.data)
         if self._stopping:
             await self.async_stop()
             self.memory = MemoryManager(self.hass, self.entry.entry_id)
@@ -100,6 +114,7 @@ class CopilotRuntime:
         self.client = await asyncio.to_thread(
             CopilotClient,
             connection=RuntimeConnection.for_stdio(path=runtime_path),
+            env=_runtime_environment(host),
             use_logged_in_user=False,
             base_directory=str(self.base_directory),
             # The backend owns idle expiry and deletes native sessions on eviction.
@@ -286,11 +301,12 @@ class CopilotRuntime:
     async def async_github_token_provider(
         self, request: GitHubTokenProviderArgs
     ) -> GitHubTokenProviderResult:
-        """Supply an expiring OAuth token only for the GitHub.com authority."""
+        """Supply the OAuth token only to the authority bound to this entry."""
+        host = github_host(self.entry.data)
         if request.get("host") not in (
-            "github.com",
-            "https://github.com",
-            "https://github.com/",
+            host,
+            f"https://{host}",
+            f"https://{host}/",
         ):
             _LOGGER.error("Refusing credentials for an unsupported GitHub host")
             return {"kind": "cancelled"}
@@ -341,7 +357,10 @@ class CopilotRuntime:
                     )
                     self.image_models = None
                     models, self.image_models = await async_probe_model_catalog(
-                        token, flow_id=self.entry.entry_id, hass=self.hass
+                        token,
+                        flow_id=self.entry.entry_id,
+                        hass=self.hass,
+                        host=github_host(self.entry.data),
                     )
             except Exception as err:
                 if is_quota_error(err):
@@ -493,17 +512,17 @@ class _ModelProbeCleanup:
 
 
 async def async_probe_models(
-    access_token: str, *, flow_id: str, hass: HomeAssistant
+    access_token: str, *, flow_id: str, hass: HomeAssistant, host: str = GITHUB_COM_HOST
 ) -> list[Any]:
     """Return chat models for configuration flows."""
     models, _ = await async_probe_model_catalog(
-        access_token, flow_id=flow_id, hass=hass
+        access_token, flow_id=flow_id, hass=hass, host=host
     )
     return models
 
 
 async def async_probe_model_catalog(
-    access_token: str, *, flow_id: str, hass: HomeAssistant
+    access_token: str, *, flow_id: str, hass: HomeAssistant, host: str = GITHUB_COM_HOST
 ) -> tuple[list[Any], list[Any] | None]:
     """Start an isolated client and discover authorized chat and image models."""
     from copilot import CopilotClient
@@ -532,6 +551,7 @@ async def async_probe_model_catalog(
         client = cleanup.client = await asyncio.to_thread(
             CopilotClient,
             connection=RuntimeConnection.for_stdio(path=runtime_path),
+            env=_runtime_environment(host),
             github_token=access_token,
             use_logged_in_user=False,
             base_directory=str(base_directory),

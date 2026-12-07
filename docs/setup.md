@@ -57,10 +57,9 @@ authenticate. Choose one of the following methods.
 
 ## 3. Connect your GitHub account
 
-In the **GitHub authentication** dialog, choose **Sign in with GitHub** for
-device activation (recommended), or **Use a fine-grained personal access token**.
-
-![The GitHub authentication dialog offering Sign in with GitHub and Use a fine-grained personal access token.](images/setup/authentication-method.png)
+In the **GitHub authentication** dialog, choose **Sign in with GitHub** or
+**Use a fine-grained personal access token** for GitHub.com. For a managed
+account on GHE.com, choose **Connect to GitHub Enterprise Cloud with data residency**.
 
 ### GitHub device activation (recommended)
 
@@ -94,6 +93,29 @@ activation.
 **Classic personal access tokens are not supported.** The integration does not
 renew PATs automatically; replace the token when it expires or is revoked.
 Keep tokens private and out of screenshots, issue reports, and chat messages.
+
+### GitHub Enterprise Cloud with data residency
+
+1. Choose **Connect to GitHub Enterprise Cloud with data residency**.
+2. Enter the tenant's web hostname or HTTPS URL, such as `https://octocorp.ghe.com`.
+   Do not add the organization path or use `api.octocorp.ghe.com`. Home
+   Assistant derives the REST API hostname from the web hostname.
+3. If your enterprise provides a device-flow app registered on the tenant,
+   enter its **public client ID**, then choose **Sign in with GitHub**. Follow
+   the tenant's sign-in and device activation prompts. The integration's
+   bundled GitHub.com OAuth client ID is not used on GHE.com.
+4. Otherwise, leave the client ID blank. Create a user-owned fine-grained PAT
+   on the **tenant**, with the **Copilot Requests** account permission, and
+   choose **Use a fine-grained personal access token**. Your enterprise must
+   permit the app or token you use.
+
+The managed user needs a Copilot Business or Enterprise seat, and the
+organization or enterprise must allow Copilot CLI. Existing GitHub.com entries
+keep their settings. To switch hosts, add a separate entry;
+reauthentication keeps the original host and account. This setup is for
+GHE.com, not self-hosted GitHub Enterprise Server. See
+[GitHub's overview of data residency](https://docs.github.com/en/enterprise-cloud@latest/admin/data-residency/about-github-enterprise-cloud-with-data-residency#github-copilot)
+for policy and feature differences.
 
 ## 4. Choose your conversation and task settings
 

@@ -58,6 +58,8 @@ For a step-by-step walkthrough with screenshots, see the
    **GitHub Copilot**.
 2. Sign in with GitHub (recommended). Alternatively, use a fine-grained PAT
    with the **Copilot Requests** account permission. Classic PATs are not supported.
+   For a managed account on `*.ghe.com`, choose
+   [GitHub Enterprise Cloud with data residency](docs/setup.md#github-enterprise-cloud-with-data-residency).
 3. Choose a **Conversation model** and, optionally, a different **AI Task model**.
    The task timeout defaults to 180 seconds. You can also enable
    **Allow control of Assist-exposed devices**, optionally enable administrator

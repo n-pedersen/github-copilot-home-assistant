@@ -32,8 +32,11 @@ from .auth import (
     ReauthenticationRequired,
     async_get_account_id,
     async_start_reauth_flow,
+    github_host,
+    oauth_client_id,
     poll_for_device_token,
     request_device_code,
+    validate_enterprise_host,
     validate_pat,
 )
 from .const import (
@@ -50,6 +53,7 @@ from .const import (
     CONF_ENABLE_DEVICE_CONTROL,
     CONF_ENABLE_HOME_ASSISTANT_API,
     CONF_ENABLE_SHARED_MEMORY,
+    CONF_GITHUB_HOST,
     CONF_MCP_ALLOW_USERS,
     CONF_MCP_SATELLITES,
     CONF_MCP_SERVER_ENTRIES,
@@ -57,13 +61,13 @@ from .const import (
     CONF_MCP_WRITE_SERVERS,
     CONF_MODEL,
     CONF_MODEL_BILLING,
+    CONF_OAUTH_CLIENT_ID,
     CONF_REFRESH_TOKEN,
     CONF_REFRESH_TOKEN_EXPIRES_AT,
     DEFAULT_AI_TASK_TIMEOUT,
     DOMAIN,
+    GITHUB_COM_HOST,
     NAME,
-    OAUTH_CLIENT_ID,
-    OAUTH_DEVICE_VERIFICATION_URL,
 )
 from .history import selected_satellite_entity_ids
 from .llm_api import home_assistant_api_supported, selected_llm_apis
@@ -101,6 +105,7 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._device: dict[str, Any] | None = None
         self._credentials: dict[str, Any] = {}
+        self._authority: dict[str, str] = {}
         self._models: list[Any] = []
         self._reauth_entry: ConfigEntry | None = None
         self._oauth_task: asyncio.Task[dict[str, Any]] | None = None
@@ -112,14 +117,58 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """Choose the GitHub sign-in method."""
-        return self.async_show_menu(step_id="user", menu_options=["oauth", "pat"])
+        return self.async_show_menu(
+            step_id="user", menu_options=["oauth", "pat", "enterprise"]
+        )
+
+    async def async_step_enterprise(
+        self, user_input: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Set the data-residency tenant before accepting any credentials."""
+        errors: dict[str, str] = {}
+        if self._reauth_entry is not None:
+            return self.async_abort(reason="account_mismatch")
+        if user_input is not None:
+            try:
+                host = validate_enterprise_host(user_input[CONF_GITHUB_HOST])
+            except ValueError:
+                errors[CONF_GITHUB_HOST] = "invalid_enterprise_host"
+            else:
+                self._authority = {CONF_GITHUB_HOST: host}
+                if client_id := user_input.get(CONF_OAUTH_CLIENT_ID, "").strip():
+                    self._authority[CONF_OAUTH_CLIENT_ID] = client_id
+                return await self.async_step_enterprise_auth()
+        return self.async_show_form(
+            step_id="enterprise",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_GITHUB_HOST): TextSelector(),
+                    vol.Optional(CONF_OAUTH_CLIENT_ID): TextSelector(),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_enterprise_auth(
+        self, user_input: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Choose a credential for the validated tenant."""
+        return self.async_show_menu(
+            step_id="enterprise_auth",
+            menu_options=["oauth", "pat"]
+            if oauth_client_id(self._authority)
+            else ["pat"],
+            description_placeholders={"github_host": github_host(self._authority)},
+        )
 
     async def async_step_oauth(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         """Sign in with GitHub's OAuth device authorization flow."""
-        if not OAUTH_CLIENT_ID:
+        client_id = oauth_client_id(self._authority)
+        if not client_id:
             return self.async_abort(reason="oauth_not_configured")
+        host = github_host(self._authority)
 
         async with self._oauth_lock:
             if self._removed:
@@ -127,7 +176,7 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
             if self._oauth_task is None:
                 session = async_get_clientsession(self.hass)
                 try:
-                    device = await request_device_code(session, OAUTH_CLIENT_ID)
+                    device = await request_device_code(session, client_id, host=host)
                 except OAuthError as err:
                     _LOGGER.warning("Unable to start GitHub OAuth device flow: %s", err)
                     return self.async_abort(reason="oauth_unavailable")
@@ -137,10 +186,11 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._oauth_task = self.hass.async_create_task(
                     poll_for_device_token(
                         session,
-                        client_id=OAUTH_CLIENT_ID,
+                        client_id=client_id,
                         device_code=device["device_code"],
                         expires_in=int(device["expires_in"]),
                         interval=int(device.get("interval", 5)),
+                        host=host,
                     ),
                     "GitHub Copilot device authorization",
                 )
@@ -152,9 +202,7 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
                 progress_action="authorize",
                 progress_task=self._oauth_task,
                 description_placeholders={
-                    "verification_uri": self._device.get(
-                        "verification_uri", OAUTH_DEVICE_VERIFICATION_URL
-                    ),
+                    "verification_uri": self._device["verification_uri"],
                     "user_code": self._device["user_code"],
                 },
             )
@@ -256,8 +304,9 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
                 ]
             _apply_mcp_options(self.hass, options, user_input, self._mcp_form_entries)
             options[CONF_LLM_HASS_API] = selected_llm_apis(options)
+            host = github_host(self._authority)
             return self.async_create_entry(
-                title=NAME,
+                title=NAME if host == GITHUB_COM_HOST else f"{NAME} ({host})",
                 data=self._credentials,
                 options=options,
             )
@@ -273,20 +322,36 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
         self._reauth_entry = self.hass.config_entries.async_get_entry(entry_id)
         if self._reauth_entry is None:
             return self.async_abort(reason="reauth_entry_missing")
+        try:
+            host = github_host(self._reauth_entry.data)
+            if host != GITHUB_COM_HOST:
+                self._authority = {CONF_GITHUB_HOST: host}
+                if client_id := oauth_client_id(self._reauth_entry.data):
+                    self._authority[CONF_OAUTH_CLIENT_ID] = client_id
+        except OAuthError:
+            return self.async_abort(reason="account_identity_unknown")
         if not self._reauth_entry.data.get(CONF_ACCOUNT_ID):
             try:
                 await CredentialStore(
-                    self.hass, self._reauth_entry, OAUTH_CLIENT_ID
+                    self.hass, self._reauth_entry
                 ).async_ensure_account_id()
             except (OAuthError, ReauthenticationRequired):
                 return self.async_abort(reason="account_identity_unknown")
-        return self.async_show_menu(step_id="reauth", menu_options=["oauth", "pat"])
+        return self.async_show_menu(
+            step_id="reauth",
+            menu_options=["oauth", "pat"]
+            if oauth_client_id(self._authority)
+            else ["pat"],
+        )
 
     async def _async_authentication_succeeded(self) -> dict[str, Any]:
         """Validate Copilot access and continue to model selection."""
         try:
+            host = github_host(self._authority)
             account_id = await async_get_account_id(
-                async_get_clientsession(self.hass), self._credentials[CONF_ACCESS_TOKEN]
+                async_get_clientsession(self.hass),
+                self._credentials[CONF_ACCESS_TOKEN],
+                host=host,
             )
             if self._removed:
                 return self.async_abort(reason="oauth_failed")
@@ -296,11 +361,13 @@ class GitHubCopilotConfigFlow(ConfigFlow, domain=DOMAIN):
             ):
                 return self.async_abort(reason="account_mismatch")
             self._credentials[CONF_ACCOUNT_ID] = account_id
+            self._credentials.update(self._authority)
             self._models = selectable_models(
                 await async_probe_models(
                     self._credentials[CONF_ACCESS_TOKEN],
                     flow_id=uuid.uuid4().hex,
                     hass=self.hass,
+                    host=host,
                 )
             )
         except (OAuthError, ReauthenticationRequired):
@@ -506,10 +573,13 @@ class GitHubCopilotOptionsFlow(OptionsFlow):
         runtime = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
         if runtime is not None and runtime.is_started:
             return await runtime.async_list_models(force_refresh=True)
-        token = await CredentialStore(
-            self.hass, self._entry, OAUTH_CLIENT_ID
-        ).async_get_access_token()
-        return await async_probe_models(token, flow_id=uuid.uuid4().hex, hass=self.hass)
+        token = await CredentialStore(self.hass, self._entry).async_get_access_token()
+        return await async_probe_models(
+            token,
+            flow_id=uuid.uuid4().hex,
+            hass=self.hass,
+            host=github_host(self._entry.data),
+        )
 
     def _form_schema(self, values: Mapping[str, Any]) -> vol.Schema:
         """Build the form and remember the MCP entries it represents."""

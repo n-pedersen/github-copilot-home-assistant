@@ -21,6 +21,27 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+async def test_real_enterprise_setup_form_routes_to_tenant_auth_menu():
+    from homeassistant.data_entry_flow import FlowResultType
+
+    from custom_components.github_copilot.config_flow import GitHubCopilotConfigFlow
+
+    flow = GitHubCopilotConfigFlow()
+    flow.flow_id = "flow"
+    flow.handler = "github_copilot"
+    start = await flow.async_step_user()
+    assert start["type"] is FlowResultType.MENU
+    assert "enterprise" in start["menu_options"]
+
+    form = await flow.async_step_enterprise()
+    assert form["type"] is FlowResultType.FORM
+    data = form["data_schema"]({"github_host": "https://tenant.ghe.com"})
+    menu = await flow.async_step_enterprise(data)
+    assert menu["type"] is FlowResultType.MENU
+    assert list(menu["menu_options"]) == ["pat"]
+    assert menu["description_placeholders"] == {"github_host": "tenant.ghe.com"}
+
+
 def test_real_ha_satellite_and_recorder_history_contract():
     from homeassistant.components.conversation import ConversationInput
     from homeassistant.components.recorder.history import state_changes_during_period

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -10,8 +11,11 @@ import pytest
 
 from custom_components.github_copilot.auth import (
     OAuthError,
+    async_get_account_id,
     poll_for_device_token,
+    refresh_oauth_token,
     request_device_code,
+    validate_enterprise_host,
     validate_pat,
 )
 from custom_components.github_copilot.const import (
@@ -21,7 +25,9 @@ from custom_components.github_copilot.const import (
     CONF_ACCESS_TOKEN_EXPIRES_AT,
     CONF_ACCOUNT_ID,
     CONF_AUTH_METHOD,
+    CONF_GITHUB_HOST,
     CONF_MODEL_BILLING,
+    CONF_OAUTH_CLIENT_ID,
     CONF_REFRESH_TOKEN,
     OAUTH_CLIENT_ID,
     OAUTH_SCOPE,
@@ -48,7 +54,9 @@ def test_validate_pat_rejects_empty_value() -> None:
 
 
 class _Response:
-    def __init__(self, payload: dict[str, str]) -> None:
+    status = 200
+
+    def __init__(self, payload: Mapping[str, str | int]) -> None:
         self.payload = payload
 
     async def __aenter__(self) -> _Response:
@@ -60,7 +68,7 @@ class _Response:
     def raise_for_status(self) -> None:
         return None
 
-    async def json(self) -> dict[str, str]:
+    async def json(self) -> Mapping[str, str | int]:
         return self.payload
 
 
@@ -104,6 +112,83 @@ async def test_device_code_request_rejects_untrusted_verification_url() -> None:
             ),
             "public-client-id",
         )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://tenant.ghe.com",
+        "tenant.ghe.com/org",
+        "https://api.tenant.ghe.com",
+        "tenant.ghe.com:443",
+        "tenant.ghe.com.example.org",
+        "https://tenant.ghe.com@other.ghe.com",
+        "https://tenant.ghe.com?x=1",
+        "https://tenant.ghe.com/#fragment",
+        "ghe.com",
+        "github.com",
+    ],
+)
+def test_enterprise_host_rejects_non_tenant_origins(url):
+    with pytest.raises(ValueError):
+        validate_enterprise_host(url)
+
+
+async def test_enterprise_credential_requests_use_only_the_tenant():
+    host = validate_enterprise_host(" HTTPS://Tenant.GHE.com/ ")
+    device = {
+        "device_code": "code",
+        "user_code": "ABCD",
+        "verification_uri": f"https://{host}/login/device",
+        "expires_in": "60",
+    }
+    token = {"access_token": "access", "expires_in": "28800"}
+    identity = _Response({"id": 123})
+    session = SimpleNamespace(
+        get=Mock(return_value=identity),
+        post=Mock(side_effect=[_Response(device), _Response(token), _Response(token)]),
+    )
+    await request_device_code(session, "tenant-client", host=host)
+    await poll_for_device_token(
+        session,
+        client_id="tenant-client",
+        device_code="code",
+        expires_in=60,
+        interval=1,
+        sleep=_immediate_sleep,
+        monotonic=_clock(),
+        host=host,
+    )
+    await refresh_oauth_token(
+        session, client_id="tenant-client", refresh_token="refresh", host=host
+    )
+    assert await async_get_account_id(session, "access", host=host) == "123"
+    assert [call.args[0] for call in session.post.call_args_list] == [
+        "https://tenant.ghe.com/login/device/code",
+        "https://tenant.ghe.com/login/oauth/access_token",
+        "https://tenant.ghe.com/login/oauth/access_token",
+    ]
+    assert session.get.call_args.args == ("https://api.tenant.ghe.com/user",)
+    assert all(
+        call.kwargs["allow_redirects"] is False
+        for call in [*session.post.call_args_list, session.get.call_args]
+    )
+    with pytest.raises(OAuthError, match="unexpected verification URL"):
+        await request_device_code(
+            _Session(device), "other-client", host="other.ghe.com"
+        )
+
+
+async def test_oauth_refresh_rejects_redirect_without_consuming_response():
+    response = _Response({})
+    response.status = 307
+    response.json = AsyncMock()
+    session = SimpleNamespace(post=Mock(return_value=response))
+    with pytest.raises(OAuthError, match="redirected"):
+        await refresh_oauth_token(
+            session, client_id="client", refresh_token="refresh", host="tenant.ghe.com"
+        )
+    response.json.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -212,7 +297,7 @@ def credentials(ha_boundary, monkeypatch):
 
     refresh_mock = AsyncMock(side_effect=refresh)
     monkeypatch.setattr(module, "refresh_oauth_token", refresh_mock)
-    store = module.CredentialStore(hass, entry, OAUTH_CLIENT_ID)
+    store = module.CredentialStore(hass, entry)
     return SimpleNamespace(
         store=store,
         entry=entry,
@@ -246,6 +331,19 @@ async def test_oauth_with_enough_lifetime_is_not_refreshed(credentials):
     assert await credentials.store.async_get_access_token() == "old-access-token"
     credentials.refresh.assert_not_awaited()
     credentials.update.assert_not_called()
+
+
+async def test_enterprise_refresh_reuses_the_entry_host_and_app(credentials):
+    credentials.entry.data.update(
+        {CONF_GITHUB_HOST: "tenant.ghe.com", CONF_OAUTH_CLIENT_ID: "tenant-client"}
+    )
+    assert await credentials.store.async_get_access_token() == "new-access-token"
+    assert credentials.refresh.call_args.kwargs == {
+        "client_id": "tenant-client",
+        "refresh_token": "old-refresh-token",
+        "host": "tenant.ghe.com",
+    }
+    assert credentials.entry.data[CONF_GITHUB_HOST] == "tenant.ghe.com"
 
 
 async def test_pat_is_not_refreshed_or_assigned_an_expiry(credentials):
@@ -297,7 +395,7 @@ async def test_refresh_discards_stale_response_after_reauthentication(
 
     credentials.refresh.side_effect = refresh
     other_store = credentials.module.CredentialStore(
-        credentials.store.hass, credentials.entry, OAUTH_CLIENT_ID
+        credentials.store.hass, credentials.entry
     )
     pending = asyncio.gather(
         credentials.store.async_get_access_token(),
@@ -369,10 +467,7 @@ async def test_account_identity_does_not_treat_forbidden_or_rate_limits_as_expir
 ):
     from aiohttp import ClientResponseError
 
-    from custom_components.github_copilot.auth import (
-        ReauthenticationRequired,
-        async_get_account_id,
-    )
+    from custom_components.github_copilot.auth import ReauthenticationRequired
 
     response = _Response({})
     response.status = status

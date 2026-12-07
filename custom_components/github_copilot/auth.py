@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -15,14 +16,16 @@ from .const import (
     CONF_ACCESS_TOKEN_EXPIRES_AT,
     CONF_ACCOUNT_ID,
     CONF_AUTH_METHOD,
+    CONF_GITHUB_HOST,
+    CONF_OAUTH_CLIENT_ID,
     CONF_REFRESH_TOKEN,
     CONF_REFRESH_TOKEN_EXPIRES_AT,
     DATA_CREDENTIAL_LOCKS,
-    OAUTH_DEVICE_CODE_URL,
+    GITHUB_COM_HOST,
+    OAUTH_CLIENT_ID,
     OAUTH_REFRESH_MARGIN_SECONDS,
     OAUTH_SCOPE,
     OAUTH_TIMEOUT_SECONDS,
-    OAUTH_TOKEN_URL,
 )
 
 if TYPE_CHECKING:
@@ -36,7 +39,10 @@ _CREDENTIAL_KEYS = (
     CONF_REFRESH_TOKEN,
     CONF_REFRESH_TOKEN_EXPIRES_AT,
     CONF_ACCOUNT_ID,
+    CONF_GITHUB_HOST,
+    CONF_OAUTH_CLIENT_ID,
 )
+_ENTERPRISE_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com")
 
 
 class OAuthError(Exception):
@@ -52,17 +58,54 @@ async def async_start_reauth_flow(hass: HomeAssistant, entry: ConfigEntry) -> No
     entry.async_start_reauth(hass)
 
 
-async def async_get_account_id(session: Any, token: str) -> str:
+def validate_enterprise_host(value: str) -> str:
+    """Accept an HTTPS tenant origin or bare tenant hostname, not an API URL."""
+    host = value.strip().lower().removeprefix("https://").removesuffix("/")
+    if not _ENTERPRISE_HOST.fullmatch(host) or host == "api.ghe.com":
+        raise ValueError("Enter a GitHub Enterprise Cloud tenant URL.")
+    return host
+
+
+def github_host(data: Mapping[str, Any]) -> str:
+    """Read the entry's authority, defaulting legacy entries to GitHub.com."""
+    host = data.get(CONF_GITHUB_HOST, GITHUB_COM_HOST)
+    if host == GITHUB_COM_HOST:
+        return GITHUB_COM_HOST
+    if not isinstance(host, str):
+        raise OAuthError("The configured GitHub host is invalid.")
+    try:
+        return validate_enterprise_host(host)
+    except ValueError as err:
+        raise OAuthError("The configured GitHub host is invalid.") from err
+
+
+def oauth_client_id(data: Mapping[str, Any]) -> str:
+    """Do not reuse the public GitHub.com app ID on a different authority."""
+    if github_host(data) == GITHUB_COM_HOST:
+        return OAUTH_CLIENT_ID
+    return data.get(CONF_OAUTH_CLIENT_ID, "")
+
+
+def _reject_redirect(response: aiohttp.ClientResponse) -> None:
+    if 300 <= response.status < 400:
+        raise OAuthError("GitHub unexpectedly redirected the authentication request.")
+
+
+async def async_get_account_id(
+    session: Any, token: str, *, host: str = GITHUB_COM_HOST
+) -> str:
     """Read the immutable GitHub user ID without requesting repository access."""
     try:
         async with session.get(
-            "https://api.github.com/user",
+            f"https://api.{host}/user",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
             },
             timeout=15,
+            allow_redirects=False,
         ) as response:
+            _reject_redirect(response)
             if response.status == 401:
                 raise ReauthenticationRequired("GitHub could not verify this account.")
             response.raise_for_status()
@@ -88,18 +131,22 @@ def validate_pat(token: str) -> str:
     return normalized
 
 
-async def request_device_code(session: Any, client_id: str) -> dict[str, Any]:
+async def request_device_code(
+    session: Any, client_id: str, *, host: str = GITHUB_COM_HOST
+) -> dict[str, Any]:
     """Request a GitHub device code without exposing response credentials."""
     if not client_id:
         raise OAuthError("The project GitHub OAuth app is not configured.")
 
     try:
         async with session.post(
-            OAUTH_DEVICE_CODE_URL,
+            f"https://{host}/login/device/code",
             data={"client_id": client_id, "scope": OAUTH_SCOPE},
             headers={"Accept": "application/json"},
             timeout=15,
+            allow_redirects=False,
         ) as response:
+            _reject_redirect(response)
             response.raise_for_status()
             payload = await response.json()
     except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as err:
@@ -120,7 +167,7 @@ async def request_device_code(session: Any, client_id: str) -> dict[str, Any]:
     if expires_in <= 0 or raw_interval < 0:
         raise OAuthError("GitHub returned an invalid device authorization.")
     interval = max(1, raw_interval)
-    if not payload["verification_uri"].startswith("https://github.com/"):
+    if payload["verification_uri"] != f"https://{host}/login/device":
         raise OAuthError("GitHub returned an unexpected verification URL.")
     return {**payload, "expires_in": expires_in, "interval": interval}
 
@@ -132,6 +179,7 @@ async def poll_for_device_token(
     device_code: str,
     expires_in: int,
     interval: int,
+    host: str = GITHUB_COM_HOST,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -145,7 +193,7 @@ async def poll_for_device_token(
             break
         try:
             async with session.post(
-                OAUTH_TOKEN_URL,
+                f"https://{host}/login/oauth/access_token",
                 data={
                     "client_id": client_id,
                     "device_code": device_code,
@@ -153,7 +201,9 @@ async def poll_for_device_token(
                 },
                 headers={"Accept": "application/json"},
                 timeout=15,
+                allow_redirects=False,
             ) as response:
+                _reject_redirect(response)
                 payload = await response.json()
         except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as err:
             raise OAuthError("Could not contact GitHub to complete sign-in.") from err
@@ -230,12 +280,12 @@ def _credential_data(auth_method: str, payload: Mapping[str, Any]) -> dict[str, 
 
 
 async def refresh_oauth_token(
-    session: Any, *, client_id: str, refresh_token: str
+    session: Any, *, client_id: str, refresh_token: str, host: str = GITHUB_COM_HOST
 ) -> dict[str, Any]:
     """Rotate a GitHub OAuth access/refresh token pair."""
     try:
         async with session.post(
-            OAUTH_TOKEN_URL,
+            f"https://{host}/login/oauth/access_token",
             data={
                 "client_id": client_id,
                 "grant_type": "refresh_token",
@@ -243,7 +293,9 @@ async def refresh_oauth_token(
             },
             headers={"Accept": "application/json"},
             timeout=15,
+            allow_redirects=False,
         ) as response:
+            _reject_redirect(response)
             payload = await response.json()
     except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as err:
         raise OAuthError("Could not contact GitHub to renew sign-in.") from err
@@ -260,10 +312,9 @@ async def refresh_oauth_token(
 class CredentialStore:
     """Refresh and persist credentials for one Home Assistant config entry."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client_id: str) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
-        self.client_id = client_id
         self._refresh_lock = hass.data.setdefault(DATA_CREDENTIAL_LOCKS, {}).setdefault(
             entry.entry_id, asyncio.Lock()
         )
@@ -285,9 +336,10 @@ class CredentialStore:
 
                 refresh_token = data.get(CONF_REFRESH_TOKEN)
                 refresh_expiry = data.get(CONF_REFRESH_TOKEN_EXPIRES_AT)
+                client_id = oauth_client_id(data)
                 if (
                     not refresh_token
-                    or not self.client_id
+                    or not client_id
                     or (refresh_expiry is not None and refresh_expiry <= time.time())
                 ):
                     raise ReauthenticationRequired(
@@ -301,8 +353,9 @@ class CredentialStore:
                 try:
                     rotated = await refresh_oauth_token(
                         async_get_clientsession(self.hass),
-                        client_id=self.client_id,
+                        client_id=client_id,
                         refresh_token=refresh_token,
+                        host=github_host(data),
                     )
                 except (OAuthError, ReauthenticationRequired):
                     if self._credentials_changed(data):
@@ -333,7 +386,9 @@ class CredentialStore:
             from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
             account_id = await async_get_account_id(
-                async_get_clientsession(self.hass), token
+                async_get_clientsession(self.hass),
+                token,
+                host=github_host(self.entry.data),
             )
             self.hass.config_entries.async_update_entry(
                 self.entry, data={**self.entry.data, CONF_ACCOUNT_ID: account_id}

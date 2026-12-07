@@ -7,6 +7,9 @@ AUTH_METHOD_OAUTH = "oauth"
 AUTH_METHOD_PAT = "pat"
 CONF_AUTH_METHOD = "auth_method"
 CONF_ACCOUNT_ID = "account_id"
+CONF_GITHUB_HOST = "github_host"
+CONF_OAUTH_CLIENT_ID = "oauth_client_id"
+GITHUB_COM_HOST = "github.com"
 DATA_CREDENTIAL_LOCKS = f"{DOMAIN}_credential_locks"
 DATA_PROVISION_LOCK = f"{DOMAIN}_provision_lock"
 DATA_RUNTIME_PRUNE = f"{DOMAIN}_runtime_prune"
@@ -96,10 +99,7 @@ MEMORY_POLICY = (
 
 # Public Client ID of the project's GitHub OAuth App (device flow, no secret).
 OAUTH_CLIENT_ID = "Ov23ctvtguJtOQzqvUYH"
-OAUTH_DEVICE_CODE_URL = "https://github.com/login/device/code"
-OAUTH_TOKEN_URL = "https://github.com/login/oauth/access_token"
 OAUTH_SCOPE = "offline_access"
-OAUTH_DEVICE_VERIFICATION_URL = "https://github.com/login/device"
 OAUTH_TIMEOUT_SECONDS = 900
 # The SDK refreshes tokens with one hour remaining; allow for callback latency.
 OAUTH_REFRESH_MARGIN_SECONDS = 3660

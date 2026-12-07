@@ -72,6 +72,26 @@ async def test_token_provider_refuses_other_authorities_without_reading_credenti
     assert "Refusing credentials" in caplog.text
 
 
+async def test_enterprise_token_provider_only_serves_the_bound_tenant(oauth_runtime):
+    oauth_runtime.entry.data["github_host"] = "tenant.ghe.com"
+    for host in ("github.com", "other.ghe.com", "https://tenant.ghe.com.evil.example"):
+        result = await oauth_runtime.async_github_token_provider(
+            GitHubTokenProviderArgs(
+                host=host, session_id=None, reason=GitHubTokenAcquireReason.INITIAL
+            )
+        )
+        assert result == {"kind": "cancelled"}
+    oauth_runtime.credentials.async_get_access_token.assert_not_awaited()
+    result = await oauth_runtime.async_github_token_provider(
+        GitHubTokenProviderArgs(
+            host="https://tenant.ghe.com",
+            session_id=None,
+            reason=GitHubTokenAcquireReason.INITIAL,
+        )
+    )
+    assert result["kind"] == "token"
+
+
 @pytest.mark.parametrize("seconds_remaining", [-1, 0, 60, 3600, 3601])
 async def test_token_provider_enforces_sdk_minimum_remaining_lifetime(
     oauth_runtime, seconds_remaining
@@ -190,8 +210,11 @@ async def test_model_list_falls_back_to_temporary_client(monkeypatch) -> None:
     async def failing_rpc(token: str) -> list[SimpleNamespace]:
         raise RuntimeError("experimental RPC unavailable")
 
-    async def probe(token: str, *, flow_id: str, hass):
+    runtime.entry.data["github_host"] = "tenant.ghe.com"
+
+    async def probe(token: str, *, flow_id: str, hass, host: str):
         assert token == "token"
+        assert host == "tenant.ghe.com"
         return [SimpleNamespace(id="probed-model")], None
 
     runtime._async_list_models_rpc = failing_rpc
@@ -338,6 +361,28 @@ async def test_runtime_disables_native_expiry_so_backend_owns_session_lifetime(
     assert sdk_runtime.factory.call_args.kwargs["session_idle_timeout_seconds"] == 0
     assert sdk_runtime.runtime.is_started
     await sdk_runtime.runtime.async_stop()
+
+
+async def test_enterprise_runtime_and_probe_use_isolated_host(sdk_runtime, monkeypatch):
+    import os
+
+    host = "tenant.ghe.com"
+    monkeypatch.setenv("COPILOT_GH_HOST", "ambient.ghe.com")
+    monkeypatch.setenv("COPILOT_API_URL", "https://example.invalid")
+    runtime = sdk_runtime.runtime
+    runtime.entry.data["github_host"] = host
+    await runtime.async_start()
+    await sdk_runtime.module.async_probe_models(
+        "test-pat", flow_id="flow", hass=runtime.hass, host=host
+    )
+    assert sdk_runtime.factory.call_count == 2
+    for call in sdk_runtime.factory.call_args_list:
+        env = call.kwargs["env"]
+        assert env["COPILOT_GH_HOST"] == env["GH_HOST"] == host
+        assert "COPILOT_API_URL" not in env
+        assert call.kwargs["use_logged_in_user"] is False
+    assert os.environ["COPILOT_GH_HOST"] == "ambient.ghe.com"
+    await runtime.async_stop()
 
 
 @pytest.mark.parametrize("enabled", [False, True])
